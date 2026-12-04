@@ -1,6 +1,14 @@
+"""PB Macro - by DrimGPO
+
+Macro de pesca para Pixel Blade (Roblox): barra ISCA, bolas verdes (várias ao mesmo tempo) e bola cinza.
+F6 liga/desliga. Clique na janela do Roblox nos 5 s depois de iniciar.
+"""
 import ctypes
+import json
 import math
+import os
 import queue
+import random
 import threading
 import time
 
@@ -9,7 +17,6 @@ import cv2
 import mss
 import numpy as np
 import pydirectinput
-from PIL import Image, ImageDraw
 
 try:
     import keyboard
@@ -35,6 +42,20 @@ ESCALA = 0.5  # fator de redução da imagem para a visão computacional
 ATRASO_INPUT = 0.03   # s: tempo do jogo para reagir ao keyUp (compensado na previsão)
 IGNORAR_FANTASMA = 0.9  # s: depois de soltar, ignora o anel-fantasma no mesmo lugar
 JANELA_CINZA = 2.5      # s: a bola cinza só vale até este tempo depois da última bola verde
+ATRASO_ISCA_PADRAO = 40  # ms: do aperto do E até o jogo registrar (ajustável no slider)
+DELTA_VIS_PADRAO = 0.6   # % de enchimento (depois do contato; negativo = antes) em que soltar o E
+LAT_FLASH_PADRAO = 0.025  # s: atraso inicial keyUp -> resultado na tela (o macro mede o real)
+def _pasta_dados():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    pasta = os.path.join(base, "PBMacro")
+    try:
+        os.makedirs(pasta, exist_ok=True)
+    except Exception:
+        pasta = base
+    return pasta
+
+
+CALIBRACAO_ARQ = os.path.join(_pasta_dados(), "calibracao.json")  # o macro aprende o ponto de soltura e guarda aqui
 
 pydirectinput.PAUSE = 0
 ctk.set_appearance_mode("dark")
@@ -60,10 +81,24 @@ class Tela:
     def __init__(self):
         self.sct = mss.mss()
         self.box = self.sct.monitors[1]  # monitor principal
+        self.fator = self.box["width"] / 1920.0  # tamanhos de referência são de uma tela 1920x1080
 
     def grab(self):
         """Frame completo em BGRA (sem cópia)."""
         shot = self.sct.grab(self.box)
+        return np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4)
+
+    def regiao(self, left, top, width, height):
+        """Captura só um retângulo (coordenadas do monitor) em RGB: bem mais rápido que a tela toda."""
+        shot = self.sct.grab({"left": self.box["left"] + int(left), "top": self.box["top"] + int(top),
+                              "width": int(width), "height": int(height)})
+        bgra = np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4)
+        return cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGB)
+
+    def regiao_bgra(self, left, top, width, height):
+        """Como `regiao`, mas devolve BGRA sem converter (a leitura de precisão converte só o que precisa)."""
+        shot = self.sct.grab({"left": self.box["left"] + int(left), "top": self.box["top"] + int(top),
+                              "width": int(width), "height": int(height)})
         return np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4)
 
     def pequena(self):
@@ -244,12 +279,268 @@ def achar_bola_cinza(small, minimo=0.85):
     return melhor
 
 
+# ---------- minigame da barra "ISCA" ----------
+def achar_isca(rgb, k):
+    """Minigame novo: uma barra escura com um BLOCO VERDE parado e um MARCADOR branco fino que vai
+    e volta. Aperta-se E quando o marcador está dentro do bloco.
+
+    `rgb` é a imagem (já reduzida) e `k` é quanto ela está reduzida em relação a uma tela
+    1920x1080 (todos os tamanhos abaixo são de referência 1080p e multiplicados por k).
+    Retorna dict com bloco=(x0,x1), trilho=(x0,x1), y, h e marcador (x ou None), ou None.
+    """
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    verde = cv2.inRange(hsv, np.array([50, 110, 170]), np.array([75, 255, 255]))
+    # o marcador branco corta o bloco ao meio quando passa por cima: costura na horizontal
+    verde = cv2.morphologyEx(verde, cv2.MORPH_CLOSE, np.ones((1, max(3, int(6 * k) | 1)), np.uint8))
+    contornos, _ = cv2.findContours(verde, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    h_img, w_img = hsv.shape[:2]
+
+    for c in contornos:
+        x, y, w, h = cv2.boundingRect(c)
+        if not (9 * k <= h <= 30 * k) or w < 12 * k or not (1.2 <= w / h <= 9):
+            continue
+        if cv2.contourArea(c) < 0.7 * w * h:   # tem que ser um retângulo cheio
+            continue
+        yc = y + h // 2
+        linha = hsv[yc]
+        v, sat = linha[:, 2], linha[:, 1]
+        # o miolo do trilho é quase preto (V~14); a moldura do painel é bem mais clara (V~60-120)
+        trilho = (v < 35) | ((linha[:, 0] >= 50) & (linha[:, 0] <= 75) & (sat >= 110)) | \
+                 ((sat < 60) & (v > 200))
+
+        def varrer(passo, x_ini):
+            x_, gap, ultimo = x_ini, 0, x_ini
+            while 0 <= x_ < w_img and abs(x_ - x_ini) < 220 * k:
+                if trilho[x_]:
+                    ultimo, gap = x_, 0
+                else:
+                    gap += 1
+                    if gap > 2:
+                        break
+                x_ += passo
+            return ultimo
+
+        tx0, tx1 = varrer(-1, x), varrer(1, x + w - 1)
+        if (tx1 - tx0) < max(3.0 * w, 50 * k):
+            continue
+
+        faixa = hsv[y:y + h, tx0:tx1 + 1]
+        branco = (faixa[:, :, 2] >= 225) & (faixa[:, :, 1] < 50)
+        cols = np.nonzero(branco.sum(axis=0) >= max(3, 0.6 * h))[0]
+        marcador = float(tx0 + cols.mean()) if len(cols) else None
+        return {"bloco": (x, x + w), "trilho": (tx0, tx1), "y": yc, "h": h, "marcador": marcador}
+    return None
+
+
+class ControladorIsca:
+    """Decide o instante de apertar o E.
+
+    Prevê onde o marcador estará quando o E chegar no jogo (velocidade das últimas amostras, com
+    "rebote" nas pontas do trilho) e aperta quando essa posição prevista CRUZA o meio do bloco.
+    Apertar no meio (e não na entrada do bloco) deixa folga para os dois lados se o atraso variar.
+    """
+
+    def __init__(self):
+        self.hist = []
+        self.t_press = -9.0
+        self.t_inicio = None
+        self.d_ant = None
+        self.bloco_ant = None
+
+    def atualizar(self, isca, t, atraso):
+        if self.t_inicio is None:
+            self.t_inicio = t
+        x = isca["marcador"]
+        if x is None:
+            return False
+        bx0, bx1 = isca["bloco"]
+        tx0, tx1 = isca["trilho"]
+        larg_b = max(1.0, bx1 - bx0)
+        meio = (bx0 + bx1) / 2.0
+
+        # bloco novo (mudou de lugar): recomeça o histórico
+        if self.bloco_ant is None or abs(bx0 - self.bloco_ant[0]) > 4 or abs(bx1 - self.bloco_ant[1]) > 6:
+            self.hist, self.d_ant = [], None
+        self.bloco_ant = (bx0, bx1)
+
+        self.hist = [(tt, xx) for tt, xx in self.hist if t - tt < 0.12]
+        self.hist.append((t, x))
+        v = 0.0
+        t0, x0 = self.hist[0]
+        if t - t0 > 0.012:
+            v = (x - x0) / (t - t0)
+
+        p = x + v * atraso
+        larg = max(1.0, float(tx1 - tx0))
+        u = (p - tx0) % (2 * larg)
+        p = tx0 + (u if u <= larg else 2 * larg - u)   # rebate nas pontas
+
+        d = p - meio
+        cruzou = self.d_ant is not None and (self.d_ant * d <= 0)
+        centrado = abs(d) <= 0.18 * larg_b
+        self.d_ant = d
+
+        dist = 0.0 if bx0 <= x <= bx1 else min(abs(x - bx0), abs(x - bx1))
+        perto = dist <= abs(v) * atraso + 0.2 * larg_b
+        carencia = (t - self.t_inicio) >= 0.3          # a barra acabou de abrir: espera ela firmar
+        if (cruzou or centrado) and perto and carencia and (t - self.t_press) > 0.45:
+            self.t_press = t
+            return True
+        return False
+
+
+# ---------- soltura de precisão da bola verde ----------
+class LeitorBola:
+    """Lê SÓ a região em volta de uma bola (centenas de leituras/s) e devolve o instante da captura,
+    o quanto o disco já encheu (mesma conta da v10.2) e a cor do centro (para ler o resultado)."""
+
+    def __init__(self, tela, cx, cy, raio):
+        """cx, cy, raio em pixels da tela cheia."""
+        m = int(raio * 1.3)
+        W, H = tela.box["width"], tela.box["height"]
+        self.tela = tela
+        self.left, self.top = max(0, int(cx - m)), max(0, int(cy - m))
+        self.w, self.h = max(8, min(W - self.left, 2 * m)), max(8, min(H - self.top, 2 * m))
+        self.cx, self.cy = cx - self.left, cy - self.top
+        self.r0 = raio
+        self.raio_atual = raio
+        yy, xx = np.ogrid[:self.h, :self.w]
+        d2 = (xx - self.cx) ** 2 + (yy - self.cy) ** 2
+        self.circ = ((d2 <= (0.86 * raio) ** 2).astype(np.uint8)) * 255      # onde contar o disco
+        self.zona = ((d2 <= (1.2 * raio) ** 2).astype(np.uint8)) * 255       # onde procurar o anel
+
+    def ler(self):
+        t0 = time.perf_counter()
+        bgra = self.tela.regiao_bgra(self.left, self.top, self.w, self.h)
+        t1 = time.perf_counter()
+        hsv = cv2.cvtColor(cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR), cv2.COLOR_BGR2HSV)
+        # raio ATUAL do anel: em algumas bolas o anel encolhe enquanto o disco enche, e o contato
+        # acontece quando o disco encosta no anel de agora (não no tamanho inicial)
+        anel = cv2.bitwise_and(cv2.inRange(hsv, ANEL_VERDE_LO, ANEL_VERDE_HI), self.zona)
+        ys, xs = np.nonzero(anel)
+        raio = self.r0
+        if len(xs) > 40:
+            raio = max(xs.max() - xs.min() + 1, ys.max() - ys.min() + 1) / 2.0
+            raio = min(max(raio, 0.3 * self.r0), 1.15 * self.r0)
+        self.raio_atual = raio
+        n = cv2.countNonZero(cv2.bitwise_and(cv2.inRange(hsv, DISCO_LO, DISCO_HI), self.circ))
+        fill = math.sqrt(n / math.pi) / (0.86 * raio)
+        cy, cx = int(self.cy), int(self.cx)
+        centro = np.median(hsv[max(0, cy - 4):cy + 5, max(0, cx - 4):cx + 5].reshape(-1, 3), axis=0)
+        return 0.5 * (t0 + t1), fill, centro
+
+
+def resultado_pela_cor(c):
+    """Cor do centro da bola depois da soltura: 'P' = flash verde vivo ("Perfeito!"),
+    'F' = disco bege ("Fraco"), None = ainda não mudou."""
+    h, s, v = float(c[0]), float(c[1]), float(c[2])
+    if 8 <= h <= 35 and s >= 70 and v >= 110:
+        return "F"
+    if 55 <= h <= 76 and s >= 150 and v >= 170:
+        return "P"
+    return None
+
+
+def estimar_contato(amostras, lo=0.30, hi=0.80, n=400):
+    """Ajusta uma reta (enchimento x tempo) na parte linear e devolve (instante em que a leitura
+    chegaria a 100%, velocidade em fração/s). O disco enche em linha reta; perto do fim a leitura
+    achata (o disco encosta no contorno escuro), por isso só se usa a faixa 30%-80%. Usa TODAS as
+    leituras da faixa (o jogo atualiza a imagem em degraus de 1/60 s; poucas leituras dariam
+    uma inclinação ruidosa)."""
+    pts = [(t, f) for t, f in amostras if lo <= f <= hi][-n:]
+    if pts:   # só os últimos 0,35 s: segue pequenas curvaturas (ex.: anel que encolhe)
+        pts = [p for p in pts if p[0] >= pts[-1][0] - 0.35]
+    if len(pts) < 6:
+        return None
+    t = np.array([p[0] for p in pts])
+    f = np.array([p[1] for p in pts])
+    tm = t.mean()
+    m, b = np.polyfit(t - tm, f, 1)
+    if m < 0.3:
+        return None
+    return tm + (1.0 - b) / m, float(m)
+
+
+class Calibrador:
+    """Aprende em que ponto soltar. Usa a medida real de cada bola: quanto tempo DEPOIS do contato o
+    resultado apareceu na tela (delta, em ms) e se foi Perfeito ou Fraco. Os Perfeitos marcam o
+    miolo da janela; os Fracos mais próximos marcam as bordas. Soltar no centro estimado."""
+
+    def __init__(self, delta0, auto=True):
+        self.delta0 = float(delta0)
+        self.auto = auto
+        self.lat = LAT_FLASH_PADRAO
+        self.hist = []          # (delta_ms, perfeito?)
+        self.falhas_seguidas = 0
+        self.n_lat = 0
+        self.carregado = False
+        if auto:
+            try:
+                with open(CALIBRACAO_ARQ, encoding="utf-8") as f:
+                    d = json.load(f)
+                self.delta0 = float(d["delta"])
+                self.lat = float(d.get("lat", self.lat))
+                self.carregado = True
+            except Exception:
+                pass
+
+    def centro(self):
+        """Ponto (em %) com a maior taxa de Perfeito, suavizada (núcleo gaussiano de 0,2%): robusto a
+        um Fraco/Perfeito fora do lugar. None enquanto houver menos de 2 Perfeitos."""
+        ps = [d for d, ok in self.hist if ok]
+        if len(ps) < 2:
+            return None
+        todos = self.hist
+        melhor, c_melhor = -1.0, None
+        lo, hi = min(d for d, _ in todos) - 0.2, max(d for d, _ in todos) + 0.2
+        c = lo
+        while c <= hi + 1e-9:
+            w_all = w_p = 0.0
+            for d, ok in todos:
+                w = math.exp(-0.5 * ((d - c) / 0.2) ** 2)
+                w_all += w
+                if ok:
+                    w_p += w
+            taxa = (w_p + 0.3) / (w_all + 1.0)     # um pouco de "prior" para não premiar pontos com 1 amostra
+            if taxa > melhor + 1e-9:
+                melhor, c_melhor = taxa, c
+            c += 0.05
+        return c_melhor
+
+    def delta_alvo(self):
+        """ms depois do contato em que o resultado deve aparecer (valor desta bola)."""
+        if not self.auto:
+            return self.delta0
+        c = self.centro()
+        if c is None:   # ainda explorando: espalha em volta do ponto inicial para achar a janela
+            amp = 0.4 if self.carregado else 0.5
+            if self.falhas_seguidas >= 6:      # nada acertou: alarga a busca (janela longe do padrão)
+                amp = min(6.0, amp + 0.8 * (self.falhas_seguidas - 5))
+            return self.delta0 + random.uniform(-0.5 * amp, amp)   # mais para depois do contato (os Fracos estão antes)
+        return c + random.uniform(-0.25, 0.25)
+
+    def registrar(self, delta_ms, perfeito, lat_medida):
+        if 0.005 < lat_medida < 0.30:
+            # 1ª medida vale direto (o valor inicial é só um chute); depois média móvel
+            self.lat = lat_medida if self.n_lat == 0 else 0.6 * self.lat + 0.4 * lat_medida
+            self.n_lat += 1
+        self.hist = (self.hist + [(delta_ms, perfeito)])[-40:]
+        self.falhas_seguidas = 0 if perfeito else self.falhas_seguidas + 1
+        c = self.centro()
+        if self.auto and c is not None:
+            try:
+                with open(CALIBRACAO_ARQ, "w", encoding="utf-8") as f:
+                    json.dump({"delta": round(c, 1), "lat": round(self.lat, 4)}, f)
+            except Exception:
+                pass
+
+
 # ---------- app ----------
 class App:
     def __init__(self, root):
         self.root = root
         root.title(TITULO)
-        root.geometry("360x720")
+        root.geometry("360x560")
         root.resizable(False, False)
         root.attributes("-topmost", True)
 
@@ -257,50 +548,41 @@ class App:
         self.parar = threading.Event()
         self.thread = None
         self.fila = queue.Queue()
+        self.peixes = 0
 
-        # cabeçalho
         ctk.CTkLabel(root, text=TITULO, font=ctk.CTkFont(size=28, weight="bold"))\
             .pack(pady=(16, 6))
         self.lbl_loop = ctk.CTkLabel(root, text="Macro: OFF", text_color=AZUL)
         self.lbl_loop.pack()
         self.lbl_status = ctk.CTkLabel(root, text="Status: Parado", text_color="gray70")
-        self.lbl_status.pack(pady=(4, 10))
+        self.lbl_status.pack(pady=(4, 2))
+        self.lbl_peixes = ctk.CTkLabel(root, text="Peixes pescados: 0", text_color="gray70")
+        self.lbl_peixes.pack(pady=(0, 10))
 
-        # abas
-        abas = ctk.CTkTabview(root, width=320, height=375)
-        abas.pack(padx=20)
-        aba_macro = abas.add("Macro")
-        aba_det = abas.add("Detecção")
-
-        self.v_vara = self.slider(aba_macro, "Segurar a vara", 0.5, 6, 3.0, "{}: {:.1f} s", 55)
-        self.v_ms = self.slider(aba_macro, "Intervalo toques (bola cinza)", 15, 150, 40,
+        painel = ctk.CTkFrame(root, width=320)
+        painel.pack(padx=20, fill="x")
+        self.v_vara = self.slider(painel, "Segurar a vara", 0.5, 6, 3.0, "{}: {:.1f} s", 55)
+        self.v_ms = self.slider(painel, "Intervalo toques (bola cinza)", 15, 150, 40,
                                 "{}: {:.0f} ms", 45)
-        self.sw_topo = ctk.CTkSwitch(aba_macro, text="Sempre no topo", command=self.alternar_topo)
+        self.v_isca = self.slider(painel, "Atraso do E na barra ISCA", 0, 120, ATRASO_ISCA_PADRAO,
+                                  "{}: {:.0f} ms", 24)
+        self.sw_topo = ctk.CTkSwitch(painel, text="Sempre no topo", command=self.alternar_topo)
         self.sw_topo.select()
         self.sw_topo.pack(pady=(18, 6))
-        self.sw_esconder = ctk.CTkSwitch(aba_macro, text="Minimizar ao iniciar")
+        self.sw_esconder = ctk.CTkSwitch(painel, text="Minimizar ao iniciar")
         self.sw_esconder.select()
-        self.sw_esconder.pack(pady=6)
+        self.sw_esconder.pack(pady=(6, 16))
 
-        self.v_soltar = self.slider(aba_det, "Soltar E (já com previsão)", 85, 100, 98,
-                                    "{}: {:.0f}%", 15)
-        ctk.CTkButton(aba_det, text="Testar detecção na tela (F8)", fg_color="gray30",
-                      hover_color="gray40", command=self.testar).pack(pady=10, padx=10, fill="x")
-        self.txt = ctk.CTkTextbox(aba_det, height=170, state="disabled")
-        self.txt.pack(padx=6, fill="x")
-
-        # botão principal
         self.btn = ctk.CTkButton(root, text="Iniciar (F6)", height=46, fg_color=VERDE,
                                  hover_color=VERDE_H, font=ctk.CTkFont(size=15, weight="bold"),
                                  command=self.alternar)
         self.btn.pack(fill="x", padx=20, pady=14)
-        ctk.CTkLabel(root, text="F6 liga/desliga  •  F8 salva foto da detecção",
-                     text_color="gray60", font=ctk.CTkFont(size=11)).pack()
+        ctk.CTkLabel(root, text="F6 liga/desliga", text_color="gray60",
+                     font=ctk.CTkFont(size=11)).pack()
 
         if keyboard:
             # os atalhos rodam em outra thread: só enfileiram, quem executa é o Tk
             keyboard.add_hotkey("f6", lambda: self.fila.put(("cmd", "alternar")))
-            keyboard.add_hotkey("f8", lambda: self.fila.put(("cmd", "testar")))
         self.drenar_fila()
 
     # --- widgets ---
@@ -318,7 +600,11 @@ class App:
 
     # --- mensagens vindas da thread ---
     def log(self, msg):
-        self.fila.put(("log", msg))
+        """Versão pública: só mostra erros (o resto do diagnóstico fica desligado)."""
+        if str(msg).startswith("Erro"):
+            self.fila.put(("status", str(msg)))
+        elif str(msg).startswith("Peixe pescado"):
+            self.fila.put(("peixe", None))
 
     def status(self, msg):
         self.fila.put(("status", msg))
@@ -326,11 +612,9 @@ class App:
     def drenar_fila(self):
         while not self.fila.empty():
             tipo, msg = self.fila.get()
-            if tipo == "log":
-                self.txt.configure(state="normal")
-                self.txt.insert("end", msg + "\n")
-                self.txt.see("end")
-                self.txt.configure(state="disabled")
+            if tipo == "peixe":
+                self.peixes += 1
+                self.lbl_peixes.configure(text=f"Peixes pescados: {self.peixes}")
             elif tipo == "status":
                 self.lbl_status.configure(text=f"Status: {msg}")
             elif tipo == "parado":
@@ -338,33 +622,6 @@ class App:
             elif tipo == "cmd":
                 getattr(self, msg)()
         self.root.after(100, self.drenar_fila)
-
-    # --- teste ---
-    def testar(self):
-        tela = Tela()
-        try:
-            bgra = tela.grab()
-            small = reduzir(bgra)
-            img = Image.fromarray(cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGB))
-        finally:
-            tela.fechar()
-
-        verdes = achar_bolas_verdes(small)
-        cinza = achar_bola_cinza(small)
-        d = ImageDraw.Draw(img)
-        for b in verdes:
-            x, y, w, h = (v / ESCALA for v in b["box"])
-            d.rectangle([x, y, x + w, y + h], outline=(0, 255, 0), width=3)
-            d.text((x, max(0, y - 14)), f"enchido {b['fill'] * 100:.0f}%", fill=(0, 255, 0))
-        if cinza:
-            cx, cy = (v / ESCALA for v in cinza["centro"])
-            r = cinza["raio"] / ESCALA
-            d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(0, 180, 255), width=4)
-        img.save("debug_tela.png")
-
-        resumo = ", ".join(f"{b['fill'] * 100:.0f}%" for b in verdes) or "-"
-        self.log(f"Verdes: {len(verdes)} (enchido: {resumo}) | "
-                 f"Cinza: {'SIM' if cinza else 'NÃO'}")
 
     # --- controle ---
     def alternar(self):
@@ -374,7 +631,9 @@ class App:
         self.cfg = {
             "vara": self.v_vara.get(),
             "ms": self.v_ms.get() / 1000,
-            "soltar": self.v_soltar.get() / 100,
+            "delta": DELTA_VIS_PADRAO,
+            "auto": True,
+            "isca": self.v_isca.get() / 1000,
         }
         self.parar.clear()
         self.thread = threading.Thread(target=self.rodar, daemon=True)
@@ -413,6 +672,9 @@ class App:
         tela = None
         try:
             tela = Tela()
+            self.cal = Calibrador(self.cfg["delta"], self.cfg["auto"])
+            if self.cal.carregado:
+                self.log(f"Calibração carregada: soltura {self.cal.delta0:+.1f}% depois do contato")
             self.status("começando em 5s (clique no Roblox)")
             self.esperar(5)
             while True:
@@ -461,6 +723,89 @@ class App:
                 return
         self.log("Bola cinza ainda na tela depois de 3 rodadas.")
 
+    def fase_isca(self, tela, isca0):
+        """Minigame da barra "ISCA": laço rápido que captura SÓ a região da barra (bem mais rápido
+        que a tela inteira) e aperta o E quando o marcador cruza o meio do bloco verde."""
+        self.status("barra ISCA")
+        self.log("Barra ISCA detectada")
+        ctrl = ControladorIsca()
+        f = tela.fator
+        tx0, tx1 = isca0["trilho"]
+        yc = isca0["y"]
+        esc = ESCALA
+        left = max(0, int(tx0 / esc - 160 * f))
+        right = min(tela.box["width"], int(tx1 / esc + 160 * f))
+        top = max(0, int(yc / esc - 90 * f))
+        alt = min(tela.box["height"] - top, int(180 * f))
+        t_visto = time.perf_counter()
+        n_apertos = 0
+        cap_t = 0.01  # tempo médio de captura+detecção (entra na previsão)
+        quadros, t_fps = 0, time.perf_counter()
+        while True:
+            self.checar()
+            t0 = time.perf_counter()
+            rgb = tela.regiao(left, top, right - left, alt)
+            isca = achar_isca(rgb, f)
+            t1 = time.perf_counter()
+            cap_t = 0.8 * cap_t + 0.2 * (t1 - t0)
+            quadros += 1
+            if isca is not None:
+                t_visto = t1
+                atraso = self.cfg["isca"] + cap_t * 0.5
+                if ctrl.atualizar(isca, t1, atraso):
+                    pydirectinput.keyDown("e")
+                    time.sleep(0.012)
+                    pydirectinput.keyUp("e")
+                    n_apertos += 1
+                    m = isca["marcador"]
+                    self.log(f"ISCA: aperto {n_apertos} (marcador {m:.0f}, bloco "
+                             f"{isca['bloco'][0]}-{isca['bloco'][1]})")
+            elif t1 - t_visto > 0.5:   # o piscar do acerto dura ~0.25 s; 0.5 s sem barra = acabou
+                break
+            time.sleep(0.001)
+        self.log(f"Barra ISCA terminou ({n_apertos} apertos, ~{quadros / max(0.01, t1 - t_fps):.0f} fps)")
+        return n_apertos
+
+    # ---------- várias bolas verdes ao mesmo tempo ----------
+    @staticmethod
+    def _atualizar_rastreio(rastreio, cands, agora):
+        """Acompanha cada anel no tempo: quem apareceu primeiro é o mais antigo da fila."""
+        for r in rastreio:
+            r["visto"] = False
+        for c in cands:
+            alvo = None
+            for r in rastreio:
+                if not r["visto"] and math.hypot(c["centro"][0] - r["c"][0],
+                                                 c["centro"][1] - r["c"][1]) < 0.5 * max(c["raio"], r["R"]):
+                    alvo = r
+                    break
+            if alvo is None:
+                alvo = {"t_primeira": agora, "hist": [], "bloq": 0.0}
+                rastreio.append(alvo)
+            alvo.update(c=c["centro"], R=c["raio"], fill=c["fill"], visto=True, t_ultima=agora, bola=c)
+            alvo["hist"] = (alvo["hist"] + [c["raio"]])[-4:]
+        rastreio[:] = [r for r in rastreio if agora - r["t_ultima"] < 0.35]
+
+    @staticmethod
+    def _estavel(r, agora):
+        """Anel que já parou de crescer (o raio não muda >4% nos últimos 3 quadros)."""
+        h = r["hist"]
+        return (len(h) >= 3 and (max(h[-3:]) - min(h[-3:])) <= 0.04 * max(h[-3:])
+                and agora - r["t_primeira"] >= 0.12 and r["fill"] < 0.2)
+
+    @staticmethod
+    def _escolher_ativa(rastreio, agora):
+        """As bolas ativam em FILA: a mais antiga primeiro (medido no vídeo). Espera a mais antiga
+        estabilizar em vez de pular para outra; se ela não encher, o laço a bloqueia e tenta a próxima."""
+        livres = [r for r in rastreio if agora >= r["bloq"]]
+        if not livres:
+            return None
+        t0 = min(r["t_primeira"] for r in livres)
+        r = max((x for x in livres if x["t_primeira"] - t0 < 0.06), key=lambda x: x["R"])
+        if App._estavel(r, agora) or (agora - r["t_primeira"] > 0.7 and r["fill"] < 0.2):
+            return r
+        return None
+
     @staticmethod
     def _velocidade(hist):
         """Velocidade (fração/s) com que o disco enche, pelas últimas amostras."""
@@ -472,130 +817,198 @@ class App:
         v = (hist[-1][1] - hist[0][1]) / dt
         return min(max(v, 0.0), 3.0)
 
-    def minigame(self, tela):
-        segurando = False
-        centro_ativo = None
-        raio_ativo = 0.0
-        t_press = 0.0
-        ignorado = None          # (cx, cy, raio, instante) da bola que acabamos de soltar
-        hist = []                # (tempo, fill) da bola ativa
-        n_bolas = 0
-        ultima_atividade = time.time()
-        fim_max = time.time() + 60
-        ausencia = 0             # frames seguidos sem candidata
-        t_ultima_verde = None    # última vez que uma bola verde de verdade apareceu
-        cinza_ant = None         # bola cinza vista no frame anterior (confirmação)
-        lat = 0.05               # atraso médio de um frame do laço (captura + detecção)
-        t_ant = time.time()
-        frames = 0
-        t_fps = time.time()
+    def segurar_bola(self, tela, b, n, n_aneis=1):
+        """Segura o E na bola ativa e solta no instante exato.
 
+        Depois do keyDown, lê só a região da bola (centenas de leituras/s), ajusta a reta de
+        enchimento, calcula quando o disco encosta no anel e AGENDA o keyUp para
+        (contato + delta - atraso do jogo). Depois da soltura lê a cor do centro (flash verde =
+        Perfeito, bege = Fraco), mede o atraso real e alimenta o auto-ajuste."""
+        cal = self.cal
+        cx, cy = b["centro"][0] / ESCALA, b["centro"][1] / ESCALA
+        raio = b["raio"] / ESCALA
+        leitor = LeitorBola(tela, cx, cy, raio)
+        delta_b = cal.delta_alvo()
+        amostras, alvo, v = [], None, 0.0
+        encolheu = False
+        t_keyup, resultado, t_res = None, None, None
+        r_min = 1.0                                   # menor raio do anel / raio inicial (anel que encolhe atrapalha a leitura)
+        cor_pre, n_r, contaminado = None, 0, False   # contaminado: a cor do centro já "parecia resultado" antes da soltura
+        t_press = time.perf_counter()
+        pydirectinput.keyDown("e")
+        segurando = True
+        t_ant = t_press
+        self.status(f"bola verde {n} (segurando E)")
         try:
-            while time.time() < fim_max:
+            while True:
                 self.checar()
-                small = tela.pequena()
-                agora = time.time()
-                lat = 0.7 * lat + 0.3 * (agora - t_ant)
-                t_ant = agora
+                t, fill, cor = leitor.ler()
+                dt = max(0.001, t - t_ant)
+                t_ant = t
+                amostras.append((t, fill))
+                r = resultado_pela_cor(cor)
 
-                frames += 1
-                if agora - t_fps >= 5:
-                    self.log(f"laço: {frames / (agora - t_fps):.0f} fps")
-                    frames, t_fps = 0, agora
-
-                verdes = achar_bolas_verdes(small)
-
-                # tira o anel-fantasma da bola que acabou de ser solta
-                cands = []
-                for b in verdes:
-                    if (ignorado is not None and agora - ignorado[3] < IGNORAR_FANTASMA and
-                            math.hypot(b["centro"][0] - ignorado[0],
-                                       b["centro"][1] - ignorado[1])
-                            < 0.6 * max(b["raio"], ignorado[2])):
-                        continue
-                    cands.append(b)
-
-                # 1) bola cinza: só existe DEPOIS das bolas verdes (aparece ~0.2 s depois da
-                #    última). Sem essa trava, círculos do cenário (céu, ícones, brilho) eram
-                #    confundidos com a bola cinza e o macro lançava a vara de novo cedo demais.
-                #    Também exige ver a mesma bola em 2 frames seguidos.
-                if (not cands and n_bolas > 0 and t_ultima_verde is not None
-                        and agora - t_ultima_verde < JANELA_CINZA):
-                    cinza = achar_bola_cinza(small)
-                    if cinza is not None and cinza_ant is not None and math.hypot(
-                            cinza["centro"][0] - cinza_ant["centro"][0],
-                            cinza["centro"][1] - cinza_ant["centro"][1]) < 0.35 * cinza["raio"]:
-                        if segurando:
-                            pydirectinput.keyUp("e")
-                            segurando = False
-                        self.log(f"Bola cinza confirmada (raio {cinza['raio']:.0f}, "
-                                 f"nota {cinza['pontos']:.2f})")
-                        self.fase_cinza(tela)
-                        return True
-                    cinza_ant = cinza
-                else:
-                    cinza_ant = None
-
-                # 2) escolhe a bola: a que já estamos segurando ou a maior
-                bola = None
-                if cands:
-                    ausencia = 0
-                    t_ultima_verde = agora
-                    if segurando:
-                        bola = min(cands, key=lambda b: math.hypot(
-                            b["centro"][0] - centro_ativo[0], b["centro"][1] - centro_ativo[1]))
-                    else:
-                        bola = cands[0]  # lista já vem ordenada, maior primeiro
-                else:
-                    ausencia += 1
-
-                if bola is not None:
-                    ultima_atividade = agora
-                    cx, cy = bola["centro"]
-
-                    # apareceu uma bola em outro lugar: solta a antiga e começa a nova
-                    if segurando and math.hypot(cx - centro_ativo[0],
-                                                cy - centro_ativo[1]) > 0.6 * raio_ativo:
-                        pydirectinput.keyUp("e")
-                        segurando = False
-                        time.sleep(0.03)
-
-                    if not segurando:
-                        pydirectinput.keyDown("e")
-                        segurando = True
-                        t_press = agora
-                        n_bolas += 1
-                        hist = []
-                        self.status(f"bola verde {n_bolas} (segurando E)")
-                    centro_ativo, raio_ativo = (cx, cy), bola["raio"]  # acompanha a deriva
-
-                    fill = bola["fill"]
-                    hist.append((agora, fill))
-                    hist = hist[-5:]
-                    previsto = fill + self._velocidade(hist) * (lat + ATRASO_INPUT)
-
-                    if (previsto >= self.cfg["soltar"] or fill >= 0.995) \
-                            and agora - t_press >= 0.25:
-                        pydirectinput.keyUp("e")
-                        segurando = False
-                        ignorado = (cx, cy, bola["raio"], agora)
-                        self.log(f"Bola {n_bolas}: soltou (lido {fill * 100:.0f}%, "
-                                 f"previsto {previsto * 100:.0f}%)")
-                    time.sleep(0.002)
+                if t_keyup is not None:                  # já soltou: espera o resultado aparecer
+                    # o jogo leva >= ~20 ms para mostrar o resultado; antes disso é lixo de outra bola
+                    # (flash/anel-fantasma da bola anterior passando pelo centro desta)
+                    if r and not contaminado and (t - t_keyup) >= 0.018:
+                        resultado, t_res = r, t
+                        break
+                    if t - t_keyup > (0.06 if contaminado else 0.40):
+                        break
                     continue
 
-                # 3) sem bola utilizável: solta o E se a bola já sumiu
-                if segurando and ausencia >= 2:
+                cor_pre = cor
+                # a bola terminou sozinha antes da soltura: só vale com o disco bem cheio e visto
+                # em 3 leituras seguidas (a cor do cenário/flash da bola anterior dava falso positivo)
+                n_r = n_r + 1 if (r and fill >= 0.60) else 0
+                if n_r >= 3:
+                    resultado, t_res = r, t
+                    break
+                if t - t_press > 0.45 and fill < 0.06:   # o disco não enche: não era a bola ativa
                     pydirectinput.keyUp("e")
                     segurando = False
-                    self.log(f"Bola {n_bolas}: sumiu com o E ainda preso (solto)")
+                    return "nao_ativa"
+                if t - t_press > 4.0:
+                    break
 
-                if time.time() - ultima_atividade > 18:
-                    return False
-                time.sleep(0.002)
+                r_min = min(r_min, leitor.raio_atual / leitor.r0)
+                encolhendo = leitor.raio_atual < 0.93 * leitor.r0   # anel encolhendo: a reta não vale
+                encolheu = encolheu or encolhendo
+                est = estimar_contato(amostras) if (fill >= 0.50 and not encolheu) else None
+                if est:
+                    t_c, v = est
+                    alvo = t_c + (delta_b / 100.0) / v     # delta_b em % de enchimento após o contato
+                agora_p = time.perf_counter()
+                soltar = False
+                if alvo is not None and alvo - agora_p <= 1.3 * dt + 0.002:
+                    soltar = True
+                elif alvo is None and fill >= (0.92 if encolheu else 0.80):  # sem reta: solta pelo nível
+                    alvo, soltar = agora_p, True
+                elif fill >= 0.97:
+                    alvo, soltar = agora_p, True
+                if soltar:
+                    while True:                          # espera de precisão (até o instante-alvo)
+                        resto = alvo - time.perf_counter()
+                        if resto <= 0:
+                            break
+                        if resto > 0.004:
+                            time.sleep(resto - 0.003)
+                    t_keyup = time.perf_counter()
+                    pydirectinput.keyUp("e")
+                    segurando = False
+                    contaminado = cor_pre is not None and resultado_pela_cor(cor_pre) is not None
         finally:
             if segurando:
                 pydirectinput.keyUp("e")
+
+        nome = {"P": "PERFEITO", "F": "FRACO"}.get(resultado, "?")
+        if t_keyup is None:
+            self.log(f"Bola {n}: terminou antes da soltura ({nome}) | disco {fill * 100:.0f}% | "
+                     f"{(t_res - t_press) * 1000:.0f} ms segurando | {len(amostras)} leituras")
+            return "fim_sozinha"
+        if resultado is None:
+            self.log(f"Bola {n}: soltou, mas não li o resultado" +
+                     (" (cor do centro já era de resultado: bola vizinha/cenário)" if contaminado else ""))
+            return "sem_resultado"
+        lat = t_res - t_keyup
+        est = None if encolheu else estimar_contato(amostras)
+        if est:
+            ms_real = (t_keyup - est[0]) * 1000.0
+            delta_real = ms_real * v / 10.0               # % de enchimento após o contato (v em fração/s)
+            cal.registrar(delta_real, resultado == "P", lat)
+            self.log(f"Bola {n}: {nome} | soltou {delta_real:+.1f}% ({ms_real:+.0f} ms) do contato "
+                     f"(alvo {delta_b:+.1f}%) | atraso {lat * 1000:.0f} ms | {v * 100:.0f}%/s | "
+                     f"{len(amostras)} leituras | anel {r_min * 100:.0f}% | {n_aneis} na tela")
+        else:
+            self.log(f"Bola {n}: {nome} (anel encolheu: soltou por nível, não entra no auto-ajuste)")
+        return resultado
+
+    def minigame(self, tela):
+        rastreio = []            # anéis acompanhados no tempo (fila)
+        ignorado = None          # (cx, cy, raio, instante) da bola que acabamos de soltar
+        n_bolas = 0
+        ultima_atividade = time.time()
+        fim_max = time.time() + 60
+        t_ultima_verde = None    # última vez que uma bola verde de verdade apareceu
+        cinza_ant = None         # bola cinza vista no frame anterior (confirmação)
+        frames, t_fps = 0, time.time()
+
+        while time.time() < fim_max:
+            self.checar()
+            small = tela.pequena()
+            agora = time.time()
+
+            frames += 1
+            if agora - t_fps >= 5:
+                self.log(f"laço: {frames / (agora - t_fps):.0f} fps")
+                frames, t_fps = 0, agora
+
+            # 0) minigame da barra "ISCA" (vem antes dos círculos verdes)
+            isca = achar_isca(small, ESCALA * tela.fator)
+            if isca is not None and isca["marcador"] is not None:
+                self.fase_isca(tela, isca)
+                ultima_atividade = time.time()
+                continue
+
+            verdes = achar_bolas_verdes(small)
+
+            # tira o anel-fantasma da bola que acabou de ser solta
+            cands = []
+            for b in verdes:
+                if (ignorado is not None and agora - ignorado[3] < IGNORAR_FANTASMA and
+                        math.hypot(b["centro"][0] - ignorado[0],
+                                   b["centro"][1] - ignorado[1])
+                        < 0.6 * max(b["raio"], ignorado[2])):
+                    continue
+                cands.append(b)
+            self._atualizar_rastreio(rastreio, cands, agora)
+            if cands:
+                t_ultima_verde = agora
+                ultima_atividade = agora
+
+            # 1) bola cinza: só existe DEPOIS das bolas verdes (aparece ~0.2 s depois da última).
+            #    Exige ver a mesma bola em 2 frames seguidos.
+            if (not cands and n_bolas > 0 and t_ultima_verde is not None
+                    and agora - t_ultima_verde < JANELA_CINZA):
+                cinza = achar_bola_cinza(small)
+                if cinza is not None and cinza_ant is not None and math.hypot(
+                        cinza["centro"][0] - cinza_ant["centro"][0],
+                        cinza["centro"][1] - cinza_ant["centro"][1]) < 0.35 * cinza["raio"]:
+                    self.log(f"Bola cinza confirmada (raio {cinza['raio']:.0f}, "
+                             f"nota {cinza['pontos']:.2f})")
+                    self.fase_cinza(tela)
+                    return True
+                cinza_ant = cinza
+            else:
+                cinza_ant = None
+
+            # 2) bola verde ativa (a mais antiga da fila): segura e solta no instante exato
+            ativa = self._escolher_ativa(rastreio, agora) if cands else None
+            if ativa is not None:
+                n_bolas += 1
+                res = self.segurar_bola(tela, ativa["bola"], n_bolas, len(rastreio))
+                agora = time.time()
+                ultima_atividade = t_ultima_verde = agora
+                if res == "nao_ativa":
+                    n_bolas -= 1
+                    ativa["falhas"] = ativa.get("falhas", 0) + 1
+                    ativa["bloq"] = agora + 1.0 * (2 ** (ativa["falhas"] - 1))   # 1 s, 2 s, 4 s...: círculo que nunca enche = falso
+                    self.log(f"Bola {n_bolas + 1}: o disco não encheu (círculo {ativa['c'][0] * 2:.0f},{ativa['c'][1] * 2:.0f}, "
+                             f"{len(rastreio)} na tela) - ignorando por {ativa['bloq'] - agora:.0f} s")
+                else:
+                    c = ativa["c"]
+                    ignorado = (c[0], c[1], ativa["R"], agora)
+                    rastreio[:] = [r for r in rastreio if r is not ativa and math.hypot(
+                        r["c"][0] - c[0], r["c"][1] - c[1]) >= 0.6 * ativa["R"]]
+                for r in rastreio:                    # durante a soltura não olhamos a tela inteira
+                    r["t_ultima"] = agora
+                cinza_ant = None
+                continue
+
+            if time.time() - ultima_atividade > 18:
+                return False
+            time.sleep(0.002)
 
         return False
 
