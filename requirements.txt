@@ -1,0 +1,7 @@
+customtkinter
+mss>=10.2
+numpy
+opencv-python-headless
+pydirectinput; sys_platform == "win32"
+keyboard; sys_platform == "win32"
+python-xlib; sys_platform == "linux"
