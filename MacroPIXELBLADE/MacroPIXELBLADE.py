@@ -1,37 +1,52 @@
 """PB Macro - by DrimGPO
 
 Macro de pesca para Pixel Blade (Roblox): barra ISCA, bolas verdes (várias ao mesmo tempo) e bola cinza.
-F6 liga/desliga. Clique na janela do Roblox nos 5 s depois de iniciar.
+Windows e Linux (X11 + Sober). F6 liga/desliga, F8 salva um diagnóstico.
+O macro só age com o Roblox em foco.
 """
-import ctypes
+import glob
 import json
+import logging
 import math
 import os
 import queue
 import random
+import sys
 import threading
 import time
+from logging.handlers import RotatingFileHandler
 
 import customtkinter as ctk
 import cv2
 import mss
 import numpy as np
-import pydirectinput
 
-try:
-    import keyboard
-except ImportError:
-    keyboard = None
+if sys.platform == "win32":
+    import entrada_windows as entrada
+else:
+    import entrada_x11 as entrada
 
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)
-except Exception:
-    pass
 
-try:  # timer do Windows em 1 ms (senão time.sleep(0.01) dorme ~15 ms)
-    ctypes.windll.winmm.timeBeginPeriod(1)
-except Exception:
-    pass
+def _pasta_dados():
+    """%APPDATA%\\PBMacro no Windows, ~/.config/PBMacro no Linux."""
+    base = (os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
+            or os.path.expanduser("~/.config"))
+    pasta = os.path.join(base, "PBMacro")
+    try:
+        os.makedirs(pasta, exist_ok=True)
+    except Exception:
+        pasta = base
+    return pasta
+
+
+PASTA_DIAG = os.path.join(_pasta_dados(), "diagnostico")
+os.makedirs(PASTA_DIAG, exist_ok=True)
+registro = logging.getLogger("pbmacro")
+registro.setLevel(logging.INFO)
+_saida = RotatingFileHandler(os.path.join(PASTA_DIAG, "macro.log"), maxBytes=1_000_000,
+                             backupCount=2, encoding="utf-8")
+_saida.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d %(message)s", "%H:%M:%S"))
+registro.addHandler(_saida)
 
 TITULO = "PB Macro - by DrimGPO"
 AZUL = "#3b8ed0"
@@ -45,19 +60,8 @@ JANELA_CINZA = 2.5      # s: a bola cinza só vale até este tempo depois da úl
 ATRASO_ISCA_PADRAO = 40  # ms: do aperto do E até o jogo registrar (ajustável no slider)
 DELTA_VIS_PADRAO = 0.6   # % de enchimento (depois do contato; negativo = antes) em que soltar o E
 LAT_FLASH_PADRAO = 0.025  # s: atraso inicial keyUp -> resultado na tela (o macro mede o real)
-def _pasta_dados():
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    pasta = os.path.join(base, "PBMacro")
-    try:
-        os.makedirs(pasta, exist_ok=True)
-    except Exception:
-        pasta = base
-    return pasta
-
-
 CALIBRACAO_ARQ = os.path.join(_pasta_dados(), "calibracao.json")  # o macro aprende o ponto de soltura e guarda aqui
 
-pydirectinput.PAUSE = 0
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
@@ -74,13 +78,52 @@ class Parar(Exception):
     pass
 
 
+class SemFoco(Exception):
+    pass
+
+
+def salvar_diagnostico(tela, motivo):
+    """Salva a tela com o que a visão encontrou desenhado por cima (tudo fica só no seu PC)."""
+    bgra = tela.grab()
+    img = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+    small = reduzir(bgra)
+    bolas = achar_bolas_verdes(small)
+    cinza = achar_bola_cinza(small)
+    isca = achar_isca(small, ESCALA * tela.fator)
+
+    def p(x, y):
+        return int(x / ESCALA), int(y / ESCALA)
+
+    for b in bolas:
+        cv2.circle(img, p(*b["centro"]), int(b["raio"] / ESCALA), (0, 0, 255), 2)
+        cv2.putText(img, f"verde {b['fill']:.0%}", p(*b["centro"]), 0, 0.7, (0, 0, 255), 2)
+    if cinza:
+        cv2.circle(img, p(*cinza["centro"]), int(cinza["raio"] / ESCALA), (255, 0, 255), 2)
+        cv2.putText(img, f"cinza {cinza['pontos']:.2f}", p(*cinza["centro"]), 0, 0.7, (255, 0, 255), 2)
+    if isca:
+        y, meia = isca["y"], isca["h"] / 2
+        cv2.rectangle(img, p(isca["trilho"][0], y - meia), p(isca["trilho"][1], y + meia), (255, 255, 0), 2)
+        cv2.rectangle(img, p(isca["bloco"][0], y - meia), p(isca["bloco"][1], y + meia), (0, 0, 255), 2)
+
+    for velho in sorted(glob.glob(os.path.join(PASTA_DIAG, "*.png")), key=os.path.getmtime)[:-18]:
+        os.remove(velho)  # guarda só os 10 últimos diagnósticos (2 imagens cada)
+    nome = time.strftime("%H%M%S") + f"-{motivo}"
+    cv2.imwrite(os.path.join(PASTA_DIAG, nome + ".png"), cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR))
+    cv2.imwrite(os.path.join(PASTA_DIAG, nome + "-marcado.png"), img)
+    resumo = (f"diagnóstico {nome}: tela {img.shape[1]}x{img.shape[0]}, verdes={len(bolas)}, "
+              f"cinza={'sim' if cinza else 'não'}, isca={'sim' if isca else 'não'}, "
+              f"janela ativa='{entrada.janela_ativa()}'")
+    registro.info(resumo)
+    return resumo
+
+
 # ---------- visão ----------
 class Tela:
     """Captura da tela. Cada thread deve criar a sua própria instância."""
 
     def __init__(self):
         self.sct = mss.mss()
-        self.box = self.sct.monitors[1]  # monitor principal
+        self.box = self.sct.monitors[1]  # primeiro monitor
         self.fator = self.box["width"] / 1920.0  # tamanhos de referência são de uma tela 1920x1080
 
     def grab(self):
@@ -462,8 +505,8 @@ def estimar_contato(amostras, lo=0.30, hi=0.80, n=400):
 
 
 class Calibrador:
-    """Aprende em que ponto soltar. Usa a medida real de cada bola: quanto tempo DEPOIS do contato o
-    resultado apareceu na tela (delta, em ms) e se foi Perfeito ou Fraco. Os Perfeitos marcam o
+    """Aprende em que ponto soltar. Usa a medida real de cada bola: quanto do enchimento passou do
+    contato quando o E foi solto (delta, em %) e se foi Perfeito ou Fraco. Os Perfeitos marcam o
     miolo da janela; os Fracos mais próximos marcam as bordas. Soltar no centro estimado."""
 
     def __init__(self, delta0, auto=True):
@@ -508,7 +551,7 @@ class Calibrador:
         return c_melhor
 
     def delta_alvo(self):
-        """ms depois do contato em que o resultado deve aparecer (valor desta bola)."""
+        """% de enchimento depois do contato em que soltar (valor desta bola)."""
         if not self.auto:
             return self.delta0
         c = self.centro()
@@ -577,12 +620,12 @@ class App:
                                  hover_color=VERDE_H, font=ctk.CTkFont(size=15, weight="bold"),
                                  command=self.alternar)
         self.btn.pack(fill="x", padx=20, pady=14)
-        ctk.CTkLabel(root, text="F6 liga/desliga", text_color="gray60",
+        ctk.CTkLabel(root, text="F6 liga/desliga  •  F8 diagnóstico", text_color="gray60",
                      font=ctk.CTkFont(size=11)).pack()
 
-        if keyboard:
-            # os atalhos rodam em outra thread: só enfileiram, quem executa é o Tk
-            keyboard.add_hotkey("f6", lambda: self.fila.put(("cmd", "alternar")))
+        # os atalhos rodam em outra thread: só enfileiram, quem executa é o Tk
+        entrada.ouvir_atalhos({"F6": lambda: self.fila.put(("cmd", "alternar")),
+                               "F8": lambda: self.fila.put(("cmd", "diagnosticar"))})
         self.drenar_fila()
 
     # --- widgets ---
@@ -600,7 +643,8 @@ class App:
 
     # --- mensagens vindas da thread ---
     def log(self, msg):
-        """Versão pública: só mostra erros (o resto do diagnóstico fica desligado)."""
+        """Tudo vai para diagnostico/macro.log; na janela aparecem só erros e peixes."""
+        registro.info(str(msg))
         if str(msg).startswith("Erro"):
             self.fila.put(("status", str(msg)))
         elif str(msg).startswith("Peixe pescado"):
@@ -623,6 +667,14 @@ class App:
                 getattr(self, msg)()
         self.root.after(100, self.drenar_fila)
 
+    def diagnosticar(self):
+        tela = Tela()
+        try:
+            salvar_diagnostico(tela, "f8")
+            self.status("diagnóstico salvo")
+        finally:
+            tela.fechar()
+
     # --- controle ---
     def alternar(self):
         if self.thread and self.thread.is_alive():
@@ -641,7 +693,7 @@ class App:
         self.lbl_loop.configure(text="Macro: ON", text_color=VERDE_H)
         self.btn.configure(text="Parar (F6)", fg_color=VERMELHO, hover_color=VERMELHO_H)
         # a janela cobre o canto esquerdo da tela (onde as bolas podem aparecer)
-        if keyboard and self.sw_esconder.get():
+        if entrada.TEM_ATALHOS and self.sw_esconder.get():
             self.root.iconify()
 
     def marcar_parado(self):
@@ -654,6 +706,21 @@ class App:
     def checar(self):
         if self.parar.is_set():
             raise Parar
+        agora = time.perf_counter()
+        if agora - self.t_foco >= 0.1:  # consultar o X custa pouco, mas não a cada leitura
+            self.t_foco = agora
+            if not entrada.jogo_em_foco():
+                raise SemFoco
+
+    def esperar_foco(self):
+        self.status("clique no Roblox para continuar")
+        self.log(f"Sem foco no Roblox (janela ativa: '{entrada.janela_ativa()}')")
+        while not entrada.jogo_em_foco():
+            if self.parar.wait(0.2):
+                raise Parar
+        self.status("começando em 2s")
+        if self.parar.wait(2):
+            raise Parar
 
     def esperar(self, s):
         fim = time.time() + s
@@ -663,9 +730,9 @@ class App:
 
     def tocar_e(self):
         """Um toque rápido no E."""
-        pydirectinput.keyDown("e")
+        entrada.keyDown("e")
         time.sleep(0.012)
-        pydirectinput.keyUp("e")
+        entrada.keyUp("e")
         time.sleep(self.cfg["ms"])
 
     def rodar(self):
@@ -675,30 +742,39 @@ class App:
             self.cal = Calibrador(self.cfg["delta"], self.cfg["auto"])
             if self.cal.carregado:
                 self.log(f"Calibração carregada: soltura {self.cal.delta0:+.1f}% depois do contato")
-            self.status("começando em 5s (clique no Roblox)")
-            self.esperar(5)
+            self.t_foco = 0.0
+            self.log(f"Iniciado: tela {tela.box['width']}x{tela.box['height']}, {self.cfg}")
             while True:
-                self.ciclo(tela)
+                try:
+                    if not entrada.jogo_em_foco():
+                        self.esperar_foco()
+                    self.ciclo(tela)
+                except SemFoco:
+                    self.soltar_tudo()
         except Parar:
             pass
         except Exception as e:
             self.log(f"Erro: {e}")
         finally:
             try:
-                pydirectinput.keyUp("e")
-                pydirectinput.mouseUp()
+                self.soltar_tudo()
             finally:
                 if tela:
                     tela.fechar()
                 self.fila.put(("parado", None))
 
+    @staticmethod
+    def soltar_tudo():
+        entrada.keyUp("e")
+        entrada.mouseUp()
+
     def ciclo(self, tela):
         self.status("lançando a vara")
-        pydirectinput.mouseDown()
+        entrada.mouseDown()
         try:
             self.esperar(self.cfg["vara"])
         finally:
-            pydirectinput.mouseUp()
+            entrada.mouseUp()
 
         # espera a boia cair na água antes de começar a detectar
         self.esperar(0.6)
@@ -709,6 +785,7 @@ class App:
             self.esperar(1.5)
         else:
             self.log("Tempo esgotado; lançando novamente.")
+            salvar_diagnostico(tela, "tempo-esgotado")
 
     def fase_cinza(self, tela):
         """Bola cinza: aperta o E exatamente 10 vezes por rodada."""
@@ -753,9 +830,9 @@ class App:
                 t_visto = t1
                 atraso = self.cfg["isca"] + cap_t * 0.5
                 if ctrl.atualizar(isca, t1, atraso):
-                    pydirectinput.keyDown("e")
+                    entrada.keyDown("e")
                     time.sleep(0.012)
-                    pydirectinput.keyUp("e")
+                    entrada.keyUp("e")
                     n_apertos += 1
                     m = isca["marcador"]
                     self.log(f"ISCA: aperto {n_apertos} (marcador {m:.0f}, bloco "
@@ -822,7 +899,7 @@ class App:
 
         Depois do keyDown, lê só a região da bola (centenas de leituras/s), ajusta a reta de
         enchimento, calcula quando o disco encosta no anel e AGENDA o keyUp para
-        (contato + delta - atraso do jogo). Depois da soltura lê a cor do centro (flash verde =
+        (contato + delta). Depois da soltura lê a cor do centro (flash verde =
         Perfeito, bege = Fraco), mede o atraso real e alimenta o auto-ajuste."""
         cal = self.cal
         cx, cy = b["centro"][0] / ESCALA, b["centro"][1] / ESCALA
@@ -835,7 +912,7 @@ class App:
         r_min = 1.0                                   # menor raio do anel / raio inicial (anel que encolhe atrapalha a leitura)
         cor_pre, n_r, contaminado = None, 0, False   # contaminado: a cor do centro já "parecia resultado" antes da soltura
         t_press = time.perf_counter()
-        pydirectinput.keyDown("e")
+        entrada.keyDown("e")
         segurando = True
         t_ant = t_press
         self.status(f"bola verde {n} (segurando E)")
@@ -866,7 +943,7 @@ class App:
                     resultado, t_res = r, t
                     break
                 if t - t_press > 0.45 and fill < 0.06:   # o disco não enche: não era a bola ativa
-                    pydirectinput.keyUp("e")
+                    entrada.keyUp("e")
                     segurando = False
                     return "nao_ativa"
                 if t - t_press > 4.0:
@@ -895,12 +972,12 @@ class App:
                         if resto > 0.004:
                             time.sleep(resto - 0.003)
                     t_keyup = time.perf_counter()
-                    pydirectinput.keyUp("e")
+                    entrada.keyUp("e")
                     segurando = False
                     contaminado = cor_pre is not None and resultado_pela_cor(cor_pre) is not None
         finally:
             if segurando:
-                pydirectinput.keyUp("e")
+                entrada.keyUp("e")
 
         nome = {"P": "PERFEITO", "F": "FRACO"}.get(resultado, "?")
         if t_keyup is None:
